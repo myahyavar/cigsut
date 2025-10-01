@@ -28,16 +28,16 @@ async def forecast(request: Request):
     df = pd.DataFrame(payload["data"])
     periods = int(payload.get("periods", 12))  # default 12 months
 
-    df = df[df["Date"].notna()]
-    df["Date"] = pd.to_datetime(df["Date"])
-    df.set_index("Date", inplace=True)
-    df.drop(columns=["Aylık Süt Miktarı Akgıda(Ton)"], inplace=True, errors="ignore")
+    df = df[df["yearMonth"].notna()]
+    df["yearMonth"] = pd.to_datetime(df["Date"])
+    df.set_index("yearMonth", inplace=True)
+    df.drop(columns=["monthlyMilkQtyAkgida"], inplace=True, errors="ignore")
 
     # Automatically interpolate all numeric columns
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     df[numeric_cols] = df[numeric_cols].interpolate(method="time").bfill().ffill()
 
-    df = df.rename(columns={"Aylık Süt Miktarı Ülke(Ton)": "milk_supply"})
+    df = df.rename(columns={"monthlyMilkQtyCountry": "milk_supply"})
     df = df.sort_index()
 
     forecast_start = df.index[-1] + pd.DateOffset(months=1)
@@ -49,7 +49,7 @@ async def forecast(request: Request):
     sarimax_forecast = sarimax_result.predict(start=forecast_index[0], end=forecast_index[-1])
 
     # Prophet
-    df_prophet = df.reset_index().rename(columns={"Date": "ds", "milk_supply": "y"})
+    df_prophet = df.reset_index().rename(columns={"yearMonth": "ds", "milk_supply": "y"})
     correlations = df.corr()['milk_supply'].sort_values(ascending=False)
     top_features = correlations[1:8].index.tolist()
     safe_features = [f for f in top_features if f in df.columns]
