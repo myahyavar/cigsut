@@ -29,7 +29,7 @@ async def forecast(request: Request):
     periods = int(payload.get("periods", 12))  # default 12 months
 
     df = df[df["yearMonth"].notna()]
-    df["yearMonth"] = pd.to_datetime(df["Date"])
+    df["yearMonth"] = pd.to_datetime(df["yearMonth"])
     df.set_index("yearMonth", inplace=True)
     df.drop(columns=["monthlyMilkQtyAkgida"], inplace=True, errors="ignore")
 
