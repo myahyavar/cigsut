@@ -4,12 +4,7 @@ import numpy as np
 import uuid
 import psycopg2
 import json
-from statsmodels.tsa.statespace.sarimax import SARIMAX
 from prophet import Prophet
-from sklearn.preprocessing import MinMaxScaler
-from keras.models import Sequential
-from keras.layers import Dense, LSTM
-from sklearn.linear_model import Ridge
 
 app = FastAPI()
 
@@ -27,84 +22,63 @@ async def forecast_price(request: Request):
     df = pd.DataFrame(payload["data"])
     periods = int(payload.get("periods", 8))  # default 8 quarters
 
+    # --- 1. Preprocessing (same structure as before) ---
     df = df[df["yearMonth"].notna()]
     df["yearMonth"] = pd.to_datetime(df["yearMonth"])
     df.set_index("yearMonth", inplace=True)
     df.drop(columns=["monthlyMilkQtyAkgida"], inplace=True, errors="ignore")
 
-    # Automatically interpolate all numeric columns
+    # Interpolate all numeric columns
     numeric_cols = df.select_dtypes(include=[np.number]).columns
-    df[numeric_cols] = df[numeric_cols].interpolate(method="time").bfill().ffill()
+    df[numeric_cols] = df[numeric_cols].interpolate(method="time").ffill()
 
+    # Keep only numeric columns and rename target
     df = df.select_dtypes(include=[np.number])
     df = df.rename(columns={"rawMilkRecommPrice": "milk_price"})
 
+    # --- 2. Resample to quarterly (3-month averages) ---
     df_q = df.resample("Q").mean()
-    forecast_index = pd.date_range(start=df_q.index[-1] + pd.offsets.QuarterEnd(), periods=periods, freq='Q')
 
-    # SARIMAX
-    sarimax_model = SARIMAX(df_q["milk_price"], order=(1,1,1), seasonal_order=(1,1,1,4))
-    sarimax_result = sarimax_model.fit(disp=False)
-    sarimax_forecast = sarimax_result.predict(start=forecast_index[0], end=forecast_index[-1])
+    # Future quarterly index (quarters after the last observed one)
+    forecast_index = pd.date_range(
+        start=df_q.index[-1] + pd.offsets.QuarterEnd(), 
+        periods=periods, 
+        freq="Q"
+    )
 
-    # Prophet
-    df_prophet = df_q.reset_index().rename(columns={"yearMonth": "ds", "milk_price": "y"})
-    model_prophet = Prophet()
+    # --- 3. Prophet-only model on quarterly data ---
+
+    # Prepare Prophet-compatible dataframe
+    df_prophet = df_q.reset_index()
+    # The index name after resample is usually "yearMonth"
+    idx_name = df_q.index.name or "yearMonth"
+    df_prophet = df_prophet.rename(columns={idx_name: "ds", "milk_price": "y"})
+
+    # Define and configure Prophet model
+    model_prophet = Prophet(
+        yearly_seasonality=True,
+        weekly_seasonality=False,
+        daily_seasonality=False,
+        changepoint_prior_scale=0.5,
+        changepoint_range=0.95
+    )
+
+    # Fit on all available quarterly data
     model_prophet.fit(df_prophet)
-    future = model_prophet.make_future_dataframe(periods=periods, freq='Q')
+
+    # Build future dataframe from our explicit quarterly index
+    future = pd.DataFrame({"ds": forecast_index})
+
+    # Predict
     forecast_prophet = model_prophet.predict(future)
-    prophet_forecast = forecast_prophet.set_index("ds").loc[forecast_index]["yhat"]
+    prophet_forecast = forecast_prophet.set_index("ds")["yhat"]
 
-    # LSTM
-    scaler = MinMaxScaler()
-    scaled_data = scaler.fit_transform(df_q)
-    target_idx = df_q.columns.get_loc("milk_price")
+    # --- 4. Save result to DB (same as before) ---
 
-    def create_seq(data, seq_len=8):
-        x, y = [], []
-        for i in range(seq_len, len(data)):
-            x.append(data[i-seq_len:i])
-            y.append(data[i][target_idx])
-        return np.array(x), np.array(y)
-
-    X_all, y_all = create_seq(scaled_data)
-    X_all = X_all.reshape((X_all.shape[0], X_all.shape[1], scaled_data.shape[1]))
-
-    model_lstm = Sequential()
-    model_lstm.add(LSTM(50, return_sequences=False, input_shape=(X_all.shape[1], X_all.shape[2])))
-    model_lstm.add(Dense(1))
-    model_lstm.compile(optimizer='adam', loss='mse')
-    model_lstm.fit(X_all, y_all, epochs=50, verbose=0)
-
-    last_seq = scaled_data[-8:].reshape((1, 8, scaled_data.shape[1]))
-    lstm_preds = []
-    for _ in range(periods):
-        pred_scaled = model_lstm.predict(last_seq)[0][0]
-        full_pred = np.zeros((scaled_data.shape[1],))
-        full_pred[target_idx] = pred_scaled
-        pred = scaler.inverse_transform([full_pred])[0][target_idx]
-        lstm_preds.append(pred)
-        new_seq = last_seq[0][1:].tolist() + [full_pred]
-        last_seq = np.array(new_seq).reshape((1, 8, scaled_data.shape[1]))
-
-    lstm_forecast = pd.Series(lstm_preds, index=forecast_index)
-
-    # Ridge Ensemble
-    ensemble_X = pd.DataFrame({
-        "sarimax": sarimax_forecast,
-        "prophet": prophet_forecast,
-        "lstm": lstm_forecast
-    })
-    ridge = Ridge()
-    ridge.fit(ensemble_X, ensemble_X.mean(axis=1))
-    ensemble_forecast = pd.Series(ridge.predict(ensemble_X), index=forecast_index)
-
-    # return {"forecast_price": ensemble_forecast.to_dict()}
-    
-    # Convert Timestamp keys to string
-    result_dict = {str(k.date()): v for k, v in ensemble_forecast.items()}
+    # Convert Timestamp keys to "YYYY-MM-DD" strings
+    result_dict = {str(k.date()): float(v) for k, v in prophet_forecast.items()}
     result_id = str(uuid.uuid4())
-    
+
     # Save to PostgreSQL
     conn = psycopg2.connect(**DB_PARAMS)
     cur = conn.cursor()
@@ -115,8 +89,9 @@ async def forecast_price(request: Request):
     conn.commit()
     cur.close()
     conn.close()
-    
+
     return {"result_id": result_id}
+
 
 @app.get("/get_result_fiyat/{result_id}")
 async def get_result(result_id: str):
