@@ -30,7 +30,7 @@ async def forecast(request: Request):
 
     # Automatically interpolate all numeric columns
     numeric_cols = df.select_dtypes(include=[np.number]).columns
-    df[numeric_cols] = df[numeric_cols].interpolate(method="time")ffill()
+    df[numeric_cols] = df[numeric_cols].interpolate(method="time").ffill()
 
     df = df.rename(columns={"monthlyMilkQtyCountry": "milk_supply"})
     df = df.sort_index()
