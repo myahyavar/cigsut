@@ -4,7 +4,7 @@ import numpy as np
 import uuid
 import psycopg2
 import json
-from prophet import Prophet
+import statsmodels.api as sm
 
 app = FastAPI()
 
@@ -28,69 +28,57 @@ async def forecast(request: Request):
     df.set_index("yearMonth", inplace=True)
     df.drop(columns=["monthlyMilkQtyAkgida"], inplace=True, errors="ignore")
 
-    # Automatically interpolate all numeric columns
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     df[numeric_cols] = df[numeric_cols].interpolate(method="time").ffill()
 
     df = df.rename(columns={"monthlyMilkQtyCountry": "milk_supply"})
     df = df.sort_index()
 
-    # Forecast index (future dates)
+    # Forecast horizon
     forecast_start = df.index[-1] + pd.DateOffset(months=1)
     forecast_index = pd.date_range(start=forecast_start, periods=periods, freq='MS')
 
-    # --- 2. Prophet-only model ---
+    # --- 2. SARIMAX MODEL USING **ALL EXOGENOUS VARIABLES** ---
 
-    # Treat whole df as "train"
-    train = df.copy()
+    train = df.copy()  # entire history is train
 
-    # Select top 7 additional regressors by correlation (based on train only)
-    correlations = train.corr()['milk_supply'].sort_values(ascending=False)
-    top_features = correlations[1:8].index.tolist()  # exclude 'milk_supply' itself
+    target = "milk_supply"
+    exog_cols = [col for col in train.columns if col != target]   # USE ALL EXOGS
 
-    # Keep only features that really exist in df
-    safe_features = [f for f in top_features if f in train.columns]
+    y_train = train[target]
+    X_train = train[exog_cols]
 
-    # Prepare Prophet-compatible dataframe
-    df_prophet = train.reset_index().rename(columns={"yearMonth": "ds", "milk_supply": "y"})
-
-    # Define and configure Prophet model
-    model_prophet = Prophet(
-        yearly_seasonality=True,
-        weekly_seasonality=True,
-        daily_seasonality=False
+    # Fit SARIMAX
+    sarimax_model = sm.tsa.statespace.SARIMAX(
+        y_train,
+        exog=X_train,
+        order=(1, 1, 1),
+        seasonal_order=(1, 1, 1, 12),
+        enforce_stationarity=False,
+        enforce_invertibility=False
     )
+    sarimax_result = sarimax_model.fit(disp=False)
 
-    # Add regressors
-    for feature in safe_features:
-        model_prophet.add_regressor(feature)
+    # Build exogenous matrix for forecast period
+    future_exog = pd.DataFrame(index=forecast_index)
 
-    # Fit model
-    model_prophet.fit(df_prophet)
-
-    # Build future dataframe for forecasting
-    future_dates = pd.DataFrame({"ds": forecast_index})
-
-    # For each regressor, extend with last known values
-    for feature in safe_features:
-        if len(train) >= periods:
-            last_values = train[feature].iloc[-periods:].values
-        else:
-            last_values = np.repeat(train[feature].iloc[-1], periods)
-
-        future_dates[feature] = last_values
+    for col in exog_cols:
+        last_val = train[col].iloc[-1]            # last known value
+        future_exog[col] = np.repeat(last_val, periods)
 
     # Predict
-    forecast_prophet = model_prophet.predict(future_dates)
-    prophet_forecast = forecast_prophet.set_index("ds")["yhat"]
+    sarimax_forecast = sarimax_result.predict(
+        start=forecast_index[0],
+        end=forecast_index[-1],
+        exog=future_exog,
+        dynamic=False
+    )
 
-    # --- 3. Save result to DB exactly as before ---
+    # --- 3. Save result to DB (same as before) ---
 
-    # Convert Timestamp keys to string (date only)
-    result_dict = {str(k.date()): float(v) for k, v in prophet_forecast.items()}
+    result_dict = {str(k.date()): float(v) for k, v in sarimax_forecast.items()}
     result_id = str(uuid.uuid4())
 
-    # Save to PostgreSQL
     conn = psycopg2.connect(**DB_PARAMS)
     cur = conn.cursor()
     cur.execute(
@@ -114,7 +102,8 @@ async def get_result(result_id: str):
     conn.close()
 
     if row:
-        return row[0]  # JSONB -> dict
+        return row[0]
     else:
         return {"error": "ID not found"}
+
 

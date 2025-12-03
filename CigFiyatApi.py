@@ -4,7 +4,7 @@ import numpy as np
 import uuid
 import psycopg2
 import json
-from prophet import Prophet
+import statsmodels.api as sm
 
 app = FastAPI()
 
@@ -22,64 +22,69 @@ async def forecast_price(request: Request):
     df = pd.DataFrame(payload["data"])
     periods = int(payload.get("periods", 8))  # default 8 quarters
 
-    # --- 1. Preprocessing (same structure as before) ---
+    # --- 1. Preprocessing (keep structure identical) ---
     df = df[df["yearMonth"].notna()]
     df["yearMonth"] = pd.to_datetime(df["yearMonth"])
     df.set_index("yearMonth", inplace=True)
     df.drop(columns=["monthlyMilkQtyAkgida"], inplace=True, errors="ignore")
 
-    # Interpolate all numeric columns
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     df[numeric_cols] = df[numeric_cols].interpolate(method="time").ffill()
 
-    # Keep only numeric columns and rename target
+    # Keep only numeric cols and rename target
     df = df.select_dtypes(include=[np.number])
     df = df.rename(columns={"rawMilkRecommPrice": "milk_price"})
 
-    # --- 2. Resample to quarterly (3-month averages) ---
+    # --- 2. Resample to quarterly ---
     df_q = df.resample("Q").mean()
 
-    # Future quarterly index (quarters after the last observed one)
+    # Quarterly future index
     forecast_index = pd.date_range(
-        start=df_q.index[-1] + pd.offsets.QuarterEnd(), 
-        periods=periods, 
+        start=df_q.index[-1] + pd.offsets.QuarterEnd(),
+        periods=periods,
         freq="Q"
     )
 
-    # --- 3. Prophet-only model on quarterly data ---
+    # --- 3. SARIMAX MODEL (REPLACING PROPHET) ---
 
-    # Prepare Prophet-compatible dataframe
-    df_prophet = df_q.reset_index()
-    # The index name after resample is usually "yearMonth"
-    idx_name = df_q.index.name or "yearMonth"
-    df_prophet = df_prophet.rename(columns={idx_name: "ds", "milk_price": "y"})
+    train_q = df_q.copy()
 
-    # Define and configure Prophet model
-    model_prophet = Prophet(
-        yearly_seasonality=True,
-        weekly_seasonality=False,
-        daily_seasonality=False,
-        changepoint_prior_scale=0.5,
-        changepoint_range=0.95
+    target = "milk_price"
+    exog_cols = [col for col in train_q.columns if col != target]  # ALL EXOGS
+
+    y_train = train_q[target]
+    X_train = train_q[exog_cols]
+
+    # Build SARIMAX
+    sarimax_model = sm.tsa.statespace.SARIMAX(
+        y_train,
+        exog=X_train,
+        order=(1, 1, 1),
+        seasonal_order=(1, 1, 1, 4),   # quarterly seasonality
+        enforce_stationarity=False,
+        enforce_invertibility=False
     )
 
-    # Fit on all available quarterly data
-    model_prophet.fit(df_prophet)
+    sarimax_result = sarimax_model.fit(disp=False)
 
-    # Build future dataframe from our explicit quarterly index
-    future = pd.DataFrame({"ds": forecast_index})
+    # Build future exogenous values (use last known values)
+    future_exog = pd.DataFrame(index=forecast_index)
+    for col in exog_cols:
+        last_val = train_q[col].iloc[-1]
+        future_exog[col] = np.repeat(last_val, periods)
 
-    # Predict
-    forecast_prophet = model_prophet.predict(future)
-    prophet_forecast = forecast_prophet.set_index("ds")["yhat"]
+    # Forecast
+    sarimax_forecast = sarimax_result.predict(
+        start=forecast_index[0],
+        end=forecast_index[-1],
+        exog=future_exog,
+        dynamic=False
+    )
 
-    # --- 4. Save result to DB (same as before) ---
-
-    # Convert Timestamp keys to "YYYY-MM-DD" strings
-    result_dict = {str(k.date()): float(v) for k, v in prophet_forecast.items()}
+    # --- 4. Save to DB (unchanged) ---
+    result_dict = {str(k.date()): float(v) for k, v in sarimax_forecast.items()}
     result_id = str(uuid.uuid4())
 
-    # Save to PostgreSQL
     conn = psycopg2.connect(**DB_PARAMS)
     cur = conn.cursor()
     cur.execute(
@@ -103,6 +108,7 @@ async def get_result(result_id: str):
     conn.close()
 
     if row:
-        return row[0]  # results is already a dict (from JSONB column)
+        return row[0]
     else:
         return {"error": "ID not found"}
+
