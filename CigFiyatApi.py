@@ -70,8 +70,12 @@ async def forecast_price(request: Request):
     # Build future exogenous values (use last known values)
     future_exog = pd.DataFrame(index=forecast_index)
     for col in exog_cols:
-        last_val = train_q[col].iloc[-1]
-        future_exog[col] = np.repeat(last_val, periods)
+        recent_vals = train_q[col].iloc[-periods:]
+    
+        start_val = recent_vals.mean()
+        end_val   = recent_vals.iloc[-1]
+
+        future_exog[col] = np.linspace(start_val, end_val, periods)
 
     # Forecast
     sarimax_forecast = sarimax_result.predict(

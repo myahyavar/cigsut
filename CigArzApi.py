@@ -63,8 +63,8 @@ async def forecast(request: Request):
     future_exog = pd.DataFrame(index=forecast_index)
 
     for col in exog_cols:
-        last_val = train[col].iloc[-1]            # last known value
-        future_exog[col] = np.repeat(last_val, periods)
+        future_exog[col] = train[col].iloc[-periods:].values
+
 
     # Predict
     sarimax_forecast = sarimax_result.predict(
