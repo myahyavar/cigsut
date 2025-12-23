@@ -5,10 +5,16 @@ import uuid
 import psycopg2
 import json
 import statsmodels.api as sm
+from prophet import Prophet
+from keras.models import Sequential
+from keras.layers import LSTM, Dense, Dropout
+from sklearn.preprocessing import MinMaxScaler
 
 app = FastAPI()
 
-# PostgreSQL connection details
+# =====================================================
+# DB CONFIG
+# =====================================================
 DB_PARAMS = {
     "dbname": "cigsutarztalepdb",
     "user": "cigsutarztalep",
@@ -16,68 +22,67 @@ DB_PARAMS = {
     "host": "/var/run/postgresql"
 }
 
+# =====================================================
+# FIXED ENSEMBLE WEIGHTS (YOURS)
+# =====================================================
+W_SARIMAX = 0.607
+W_PROPHET = 0.347
+W_LSTM    = 0.046
+
+
 @app.post("/forecast_fiyat")
-async def forecast_price(request: Request):
+async def forecast_fiyat(request: Request):
     payload = await request.json()
     df = pd.DataFrame(payload["data"])
-    periods = int(payload.get("periods", 8))  # default 8 quarters
+    periods = int(payload.get("periods", 4))  # quarters
 
-    # --- 1. Preprocessing (keep structure identical) ---
+    # =====================================================
+    # 1. PREPROCESSING
+    # =====================================================
     df = df[df["yearMonth"].notna()]
     df["yearMonth"] = pd.to_datetime(df["yearMonth"])
     df.set_index("yearMonth", inplace=True)
+
     df.drop(columns=["monthlyMilkQtyAkgida"], inplace=True, errors="ignore")
 
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     df[numeric_cols] = df[numeric_cols].interpolate(method="time").ffill()
 
-    # Keep only numeric cols and rename target
     df = df.select_dtypes(include=[np.number])
     df = df.rename(columns={"rawMilkRecommPrice": "milk_price"})
 
-    # --- 2. Resample to quarterly ---
+    # =====================================================
+    # 2. RESAMPLE TO QUARTERLY
+    # =====================================================
     df_q = df.resample("Q").mean()
 
-    # Quarterly future index
     forecast_index = pd.date_range(
         start=df_q.index[-1] + pd.offsets.QuarterEnd(),
         periods=periods,
         freq="Q"
     )
 
-    # --- 3. SARIMAX MODEL (REPLACING PROPHET) ---
-
-    train_q = df_q.copy()
-
     target = "milk_price"
-    exog_cols = [col for col in train_q.columns if col != target]  # ALL EXOGS
+    exog_cols = [c for c in df_q.columns if c != target]
 
-    y_train = train_q[target]
-    X_train = train_q[exog_cols]
-
-    # Build SARIMAX
+    # =====================================================
+    # 3. SARIMAX
+    # =====================================================
     sarimax_model = sm.tsa.statespace.SARIMAX(
-        y_train,
-        exog=X_train,
+        df_q[target],
+        exog=df_q[exog_cols],
         order=(1, 1, 1),
-        seasonal_order=(1, 1, 1, 4),   # quarterly seasonality
+        seasonal_order=(1, 1, 1, 4),
         enforce_stationarity=False,
         enforce_invertibility=False
     )
-
     sarimax_result = sarimax_model.fit(disp=False)
 
-    # Build future exogenous values (use last known values)
     future_exog = pd.DataFrame(index=forecast_index)
     for col in exog_cols:
-        recent_vals = train_q[col].iloc[-periods:]
-    
-        start_val = recent_vals.mean()
-        end_val   = recent_vals.iloc[-1]
+        recent_vals = df_q[col].iloc[-periods:]
+        future_exog[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
 
-        future_exog[col] = np.linspace(start_val, end_val, periods)
-
-    # Forecast
     sarimax_forecast = sarimax_result.predict(
         start=forecast_index[0],
         end=forecast_index[-1],
@@ -85,9 +90,92 @@ async def forecast_price(request: Request):
         dynamic=False
     )
 
-    # --- 4. Save to DB (unchanged) ---
-    result_dict = {str(k.date()): float(v) for k, v in sarimax_forecast.items()}
+    # =====================================================
+    # 4. PROPHET
+    # =====================================================
+    prophet_df = df_q.reset_index().rename(columns={
+        "yearMonth": "ds",
+        "milk_price": "y"
+    })
+
+    model_prophet = Prophet(
+        yearly_seasonality=False,
+        weekly_seasonality=False,
+        daily_seasonality=False
+    )
+
+    for col in exog_cols:
+        model_prophet.add_regressor(col)
+
+    model_prophet.fit(prophet_df[["ds", "y"] + exog_cols])
+
+    future_prophet = pd.DataFrame({"ds": forecast_index})
+    for col in exog_cols:
+        recent_vals = df_q[col].iloc[-periods:]
+        future_prophet[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
+
+    prophet_forecast = (
+        model_prophet
+        .predict(future_prophet)
+        .set_index("ds")["yhat"]
+    )
+
+    # =====================================================
+    # 5. LSTM
+    # =====================================================
+    scaler = MinMaxScaler()
+    scaler.fit(df_q)
+
+    scaled = scaler.transform(df_q)
+    target_idx = df_q.columns.get_loc(target)
+
+    seq_len = min(8, periods)
+    
+    X, y = [], []
+    for i in range(seq_len, len(scaled)):
+        X.append(scaled[i-seq_len:i])
+        y.append(scaled[i, target_idx])
+
+    X, y = np.array(X), np.array(y)
+
+    model_lstm = Sequential([
+        LSTM(64, input_shape=(seq_len, df_q.shape[1])),
+        Dropout(0.3),
+        Dense(1)
+    ])
+    model_lstm.compile(optimizer="adam", loss="mse")
+    model_lstm.fit(X, y, epochs=60, batch_size=8, verbose=0)
+
+    last_seq = scaled[-seq_len:]
+    lstm_preds = []
+
+    for _ in range(periods):
+        pred = model_lstm.predict(last_seq[np.newaxis, :, :], verbose=0)
+        temp = np.zeros((1, df_q.shape[1]))
+        temp[0, target_idx] = pred[0, 0]
+        inv = scaler.inverse_transform(temp)[0, target_idx]
+        lstm_preds.append(inv)
+
+        next_row = last_seq[-1].copy()
+        next_row[target_idx] = pred[0, 0]
+        last_seq = np.vstack([last_seq[1:], next_row])
+
+    lstm_forecast = pd.Series(lstm_preds, index=forecast_index)
+
+    # =====================================================
+    # 6. ENSEMBLE
+    # =====================================================
+    ensemble_forecast = (
+        W_SARIMAX * sarimax_forecast
+      + W_PROPHET * prophet_forecast
+      + W_LSTM    * lstm_forecast
+    )
+
+    # =====================================================
+    # 7. SAVE TO DB
+    # =====================================================
     result_id = str(uuid.uuid4())
+    result_dict = {str(k.date()): float(v) for k, v in ensemble_forecast.items()}
 
     conn = psycopg2.connect(**DB_PARAMS)
     cur = conn.cursor()
@@ -99,14 +187,19 @@ async def forecast_price(request: Request):
     cur.close()
     conn.close()
 
-    return {"result_id": result_id}
+    return {
+        "result_id": result_id
+    }
 
 
 @app.get("/get_result_fiyat/{result_id}")
 async def get_result(result_id: str):
     conn = psycopg2.connect(**DB_PARAMS)
     cur = conn.cursor()
-    cur.execute("SELECT results FROM cigsut_schema.forecast_fiyat WHERE id = %s", (result_id,))
+    cur.execute(
+        "SELECT results FROM cigsut_schema.forecast_fiyat WHERE id = %s",
+        (result_id,)
+    )
     row = cur.fetchone()
     cur.close()
     conn.close()
@@ -115,4 +208,5 @@ async def get_result(result_id: str):
         return row[0]
     else:
         return {"error": "ID not found"}
+
 
