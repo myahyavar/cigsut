@@ -80,9 +80,9 @@ async def forecast_fiyat(request: Request):
 
     future_exog = pd.DataFrame(index=forecast_index)
     for col in exog_cols:
-        recent_vals = df_q[col].iloc[-periods:]
-        future_exog[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
-
+        future_exog[col] = df_q[col].iloc[-periods:].values
+#broken        future_exog[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
+    
     sarimax_forecast = sarimax_result.predict(
         start=forecast_index[0],
         end=forecast_index[-1],
@@ -111,8 +111,8 @@ async def forecast_fiyat(request: Request):
 
     future_prophet = pd.DataFrame({"ds": forecast_index})
     for col in exog_cols:
-        recent_vals = df_q[col].iloc[-periods:]
-        future_prophet[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
+        future_prophet[col] = df_q[col].iloc[-periods:].values
+#broken        future_prophet[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
 
     prophet_forecast = (
         model_prophet
