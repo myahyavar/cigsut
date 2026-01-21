@@ -23,12 +23,11 @@ DB_PARAMS = {
 }
 
 # =====================================================
-# FIXED ENSEMBLE WEIGHTS (YOURS)
+# FIXED ENSEMBLE WEIGHTS (NON-EXOG SETUP)
 # =====================================================
-W_SARIMAX = 0.607
-W_PROPHET = 0.347
-W_LSTM    = 0.046
-
+W_SARIMAX = 0.165
+W_PROPHET = 0.567
+W_LSTM    = 0.268  # sums to 1.0
 
 @app.post("/forecast_fiyat")
 async def forecast_fiyat(request: Request):
@@ -37,7 +36,7 @@ async def forecast_fiyat(request: Request):
     periods = int(payload.get("periods", 4))  # quarters
 
     # =====================================================
-    # 1. PREPROCESSING
+    # 1) PREPROCESSING (same input format as before)
     # =====================================================
     df = df[df["yearMonth"].notna()]
     df["yearMonth"] = pd.to_datetime(df["yearMonth"])
@@ -48,132 +47,122 @@ async def forecast_fiyat(request: Request):
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     df[numeric_cols] = df[numeric_cols].interpolate(method="time").ffill()
 
-    df = df.select_dtypes(include=[np.number])
+    # Keep only numeric cols + rename target
+    df = df.select_dtypes(include=[np.number]).copy()
     df = df.rename(columns={"rawMilkRecommPrice": "milk_price"})
+    df = df.sort_index()
 
     # =====================================================
-    # 2. RESAMPLE TO QUARTERLY
+    # 2) RESAMPLE TO QUARTERLY
     # =====================================================
     df_q = df.resample("Q").mean()
 
+    target = "milk_price"
+    if target not in df_q.columns:
+        return {"error": f"Target column '{target}' not found after preprocessing."}
+
+    # Forecast index (future quarters)
     forecast_index = pd.date_range(
         start=df_q.index[-1] + pd.offsets.QuarterEnd(),
         periods=periods,
         freq="Q"
     )
 
-    target = "milk_price"
-    exog_cols = [c for c in df_q.columns if c != target]
+    y_train = df_q[target].astype(float)
 
     # =====================================================
-    # 3. SARIMAX
+    # 3) SARIMAX (NO EXOG)
     # =====================================================
     sarimax_model = sm.tsa.statespace.SARIMAX(
-        df_q[target],
-        exog=df_q[exog_cols],
+        y_train,
         order=(1, 1, 1),
-        seasonal_order=(1, 1, 1, 4),
+        seasonal_order=(0, 1, 0, 4),
         enforce_stationarity=False,
         enforce_invertibility=False
     )
-    sarimax_result = sarimax_model.fit(disp=False)
+    sarimax_res = sarimax_model.fit(disp=False)
 
-    future_exog = pd.DataFrame(index=forecast_index)
-    for col in exog_cols:
-        last_val = df_q[col].iloc[-1]
-        future_exog[col] = [last_val] * periods
-#broken        future_exog[col] = np.linspace(recent_vals.mean(), recent_vals.iloc[-1], periods)
-    
-    sarimax_forecast = sarimax_result.predict(
-        start=forecast_index[0],
-        end=forecast_index[-1],
-        exog=future_exog,
-        dynamic=False
+    sarimax_forecast = sarimax_res.forecast(steps=periods)
+    sarimax_forecast.index = forecast_index
+
+    # =====================================================
+    # 4) PROPHET (NO EXOG)
+    # =====================================================
+    prophet_df = (
+        df_q[[target]]
+        .reset_index()
+        .rename(columns={"yearMonth": "ds", target: "y"})
     )
 
-    # =====================================================
-    # 4. PROPHET
-    # =====================================================
-    prophet_df = df_q.reset_index().rename(columns={
-        "yearMonth": "ds",
-        "milk_price": "y"
-    })
-
-    model_prophet = Prophet(
-        yearly_seasonality=False,
+    m = Prophet(
+        yearly_seasonality=True,   # matches your non-exog Jupyter setup
         weekly_seasonality=False,
-        daily_seasonality=False
+        daily_seasonality=False,
+        changepoint_prior_scale=0.5,
+        changepoint_range=0.95
     )
-
-    for col in exog_cols:
-        model_prophet.add_regressor(col)
-
-    model_prophet.fit(prophet_df[["ds", "y"] + exog_cols])
+    m.fit(prophet_df[["ds", "y"]])
 
     future_prophet = pd.DataFrame({"ds": forecast_index})
-    for col in exog_cols:
-        last_val = df_q[col].iloc[-1]          # LAST observed value
-        future_prophet[col] = [last_val] * periods
-
-    prophet_forecast = (
-        model_prophet
-        .predict(future_prophet)
-        .set_index("ds")["yhat"]
-    )
+    prophet_forecast = m.predict(future_prophet).set_index("ds")["yhat"]
 
     # =====================================================
-    # 5. LSTM
+    # 5) LSTM (NO EXOG, QUARTERLY, UNIVARIATE)
     # =====================================================
+    # Fit scaler on full history (production forecast scenario; no test split)
     scaler = MinMaxScaler()
-    scaler.fit(df_q)
+    scaler.fit(df_q[[target]])
 
-    scaled = scaler.transform(df_q)
-    target_idx = df_q.columns.get_loc(target)
+    scaled = scaler.transform(df_q[[target]])  # shape (n, 1)
 
-    seq_len = min(8, periods)
-    
-    X, y = [], []
-    for i in range(seq_len, len(scaled)):
-        X.append(scaled[i-seq_len:i])
-        y.append(scaled[i, target_idx])
+    seq_len = 4  # same as your jupyter
+    if len(scaled) <= seq_len:
+        # not enough history to form sequences
+        lstm_forecast = pd.Series([float(y_train.iloc[-1])] * periods, index=forecast_index)
+    else:
+        X_train_lstm, y_train_lstm = [], []
+        for i in range(seq_len, len(scaled)):
+            X_train_lstm.append(scaled[i-seq_len:i, 0])
+            y_train_lstm.append(scaled[i, 0])
 
-    X, y = np.array(X), np.array(y)
+        X_train_lstm = np.array(X_train_lstm).reshape((-1, seq_len, 1))
+        y_train_lstm = np.array(y_train_lstm)
 
-    model_lstm = Sequential([
-        LSTM(64, input_shape=(seq_len, df_q.shape[1])),
-        Dropout(0.3),
-        Dense(1)
-    ])
-    model_lstm.compile(optimizer="adam", loss="mse")
-    model_lstm.fit(X, y, epochs=60, batch_size=8, verbose=0)
+        model_lstm = Sequential([
+            LSTM(64, input_shape=(seq_len, 1)),
+            Dropout(0.3),
+            Dense(1)
+        ])
+        model_lstm.compile(optimizer="adam", loss="mse")
+        model_lstm.fit(X_train_lstm, y_train_lstm, epochs=80, batch_size=8, verbose=0)
 
-    last_seq = scaled[-seq_len:]
-    lstm_preds = []
+        # iterative multi-step forecast
+        last_seq = scaled[-seq_len:].reshape((1, seq_len, 1))
+        preds = []
+        for _ in range(periods):
+            pred_scaled = model_lstm.predict(last_seq, verbose=0)[0, 0]
+            pred_val = scaler.inverse_transform([[pred_scaled]])[0, 0]
+            preds.append(float(pred_val))
 
-    for _ in range(periods):
-        pred = model_lstm.predict(last_seq[np.newaxis, :, :], verbose=0)
-        temp = np.zeros((1, df_q.shape[1]))
-        temp[0, target_idx] = pred[0, 0]
-        inv = scaler.inverse_transform(temp)[0, target_idx]
-        lstm_preds.append(inv)
+            # roll sequence
+            new_seq = np.roll(last_seq, shift=-1, axis=1)
+            new_seq[0, -1, 0] = pred_scaled
+            last_seq = new_seq
 
-        next_row = last_seq[-1].copy()
-        next_row[target_idx] = pred[0, 0]
-        last_seq = np.vstack([last_seq[1:], next_row])
-
-    lstm_forecast = pd.Series(lstm_preds, index=forecast_index)
+        lstm_forecast = pd.Series(preds, index=forecast_index)
 
     # =====================================================
-    # 6. ENSEMBLE
+    # 6) ENSEMBLE
     # =====================================================
+    # Align (all should already share forecast_index)
     ensemble_forecast = (
-        W_SARIMAX * sarimax_forecast
-      + W_PROPHET * prophet_forecast
-      + W_LSTM    * lstm_forecast
+        W_SARIMAX * sarimax_forecast.reindex(forecast_index).astype(float)
+      + W_PROPHET * prophet_forecast.reindex(forecast_index).astype(float)
+      + W_LSTM    * lstm_forecast.reindex(forecast_index).astype(float)
     )
 
     # =====================================================
-    # 7. SAVE TO DB
+    # 7) SAVE TO DB (same logic)
     # =====================================================
     result_id = str(uuid.uuid4())
     result_dict = {str(k.date()): float(v) for k, v in ensemble_forecast.items()}
@@ -188,9 +177,7 @@ async def forecast_fiyat(request: Request):
     cur.close()
     conn.close()
 
-    return {
-        "result_id": result_id
-    }
+    return {"result_id": result_id}
 
 
 @app.get("/get_result_fiyat/{result_id}")
@@ -209,5 +196,4 @@ async def get_result(result_id: str):
         return row[0]
     else:
         return {"error": "ID not found"}
-
 
