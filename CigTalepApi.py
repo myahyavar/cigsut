@@ -26,9 +26,9 @@ DB_PARAMS = {
     "host": os.getenv("CIGSUT_DB_HOST", "/var/run/postgresql"),
 }
 
-# Results go to the same table as the Arz API: both store only
-# (id, results-JSON {date: forecast}), so no separate table is needed.
-RESULTS_TABLE = "cigsut_schema.forecast_arz"
+# Own results table, like Arz (forecast_arz) and Fiyat (forecast_fiyat).
+# Same columns as forecast_arz: (id, results-JSON {date: forecast}).
+RESULTS_TABLE = "cigsut_schema.forecast_talep"
 
 # =====================================================
 # INPUT
